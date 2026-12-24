@@ -10,6 +10,7 @@ import {
   type SynonymLevel,
   type WordLevel,
 } from "../types";
+import { readApiJson } from "../utils/api";
 import { computeChangePercent, getTextStats } from "../utils/text";
 
 interface CompareViewProps {
@@ -89,12 +90,9 @@ export function CompareView({
           synonymLevel,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || "Unable to compare tones.");
-      }
-      setResult(data as CompareResult);
-      const firstVariant = (data as CompareResult).variants?.[0];
+      const data = await readApiJson<CompareResult>(res, "Unable to compare tones.");
+      setResult(data);
+      const firstVariant = data.variants?.[0];
       if (firstVariant) {
         onSaveHistory({
           mode: `Compare (${selectedModes.join(", ")})`,

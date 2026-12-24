@@ -32,6 +32,7 @@ import {
   type RewriteMode,
   type WordLevel,
 } from "../types";
+import { readApiJson } from "../utils/api";
 import { chunkChapterText } from "../utils/bookImport";
 import {
   computeChangePercent,
@@ -389,10 +390,7 @@ export function BookStudio({
           chapterTitle,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || "Unable to humanize this section.");
-      }
+      const data = await readApiJson<HumanizeResult>(res, "Unable to humanize this section.");
       rewrittenChunks.push((data.humanizedText ?? "").trim());
       if (Array.isArray(data.improvements)) {
         for (const note of data.improvements) {
@@ -573,8 +571,7 @@ export function BookStudio({
           length: writeLength,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Unable to write prose.");
+      const data = await readApiJson<{ text?: string }>(res, "Unable to write prose.");
       setGeneratedDraft(data.text || "");
     } catch (err) {
       setWriteError(err instanceof Error ? err.message : "Could not generate text right now.");
@@ -646,9 +643,8 @@ export function BookStudio({
           notes: book.notes,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Unable to edit passage.");
-      setEditResult(data as BookEditResult);
+      const data = await readApiJson<BookEditResult>(res, "Unable to edit passage.");
+      setEditResult(data);
       setEditSubTab("suggestions");
       onSaveHistory({
         mode: `Book ${editType}`,
@@ -712,9 +708,8 @@ export function BookStudio({
           wordLevel: book.wordLevel,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Unable to generate outline.");
-      updateBook((prev) => ({ ...prev, outline: (data.outline as BookOutlineItem[]) || [] }));
+      const data = await readApiJson<{ outline?: BookOutlineItem[] }>(res, "Unable to generate outline.");
+      updateBook((prev) => ({ ...prev, outline: data.outline || [] }));
     } catch (err) {
       setOutlineError(err instanceof Error ? err.message : "Could not generate outline.");
     } finally {

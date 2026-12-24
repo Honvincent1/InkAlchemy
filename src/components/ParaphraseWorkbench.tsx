@@ -33,6 +33,7 @@ import {
   normalizeWordKey,
   preserveCasing,
 } from "../utils/text";
+import { readApiJson } from "../utils/api";
 import { FreezeWordsPopover } from "./FreezeWordsPopover";
 import { SynonymPopover } from "./SynonymPopover";
 
@@ -165,11 +166,8 @@ export function ParaphraseWorkbench({
           frozenWords,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || "Failed to paraphrase text.");
-      }
-      setResult(data as ParaphraseResult);
+      const data = await readApiJson<ParaphraseResult>(res, "Failed to paraphrase text.");
+      setResult(data);
       setOutputText(data.paraphrased || "");
       setOutputTab("interactive");
       onSaveHistory({
@@ -301,10 +299,10 @@ export function ParaphraseWorkbench({
           wordLevel,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || "Unable to fetch synonyms.");
-      }
+      const data = await readApiJson<{ alternatives?: string[]; partOfSpeech?: string }>(
+        res,
+        "Unable to fetch synonyms."
+      );
       const list = Array.isArray(data.alternatives)
         ? data.alternatives.map((alt: string) => preserveCasing(word, alt))
         : [];

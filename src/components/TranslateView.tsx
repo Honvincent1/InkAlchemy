@@ -8,6 +8,7 @@ import {
   type TranslateResult,
   type WordLevel,
 } from "../types";
+import { readApiJson } from "../utils/api";
 import { getTextStats } from "../utils/text";
 
 interface TranslateViewProps {
@@ -76,9 +77,8 @@ export function TranslateView({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ text: trimmed, sourceLang, targetLang, tone, wordLevel }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Unable to translate text.");
-      setResult(data as TranslateResult);
+      const data = await readApiJson<TranslateResult>(res, "Unable to translate text.");
+      setResult(data);
       onSaveHistory({
         mode: `Translate → ${targetLang}`,
         wordLevel,

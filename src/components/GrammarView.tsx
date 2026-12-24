@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { Check, Copy, Loader2, RotateCcw } from "lucide-react";
 import type { EnglishDialect, GrammarResult } from "../types";
+import { readApiJson } from "../utils/api";
 import { getTextStats } from "../utils/text";
 
 interface GrammarViewProps {
@@ -64,9 +65,8 @@ export function GrammarView({ sharedText, setSharedText, onSaveHistory }: Gramma
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ text: trimmed, dialect }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Unable to check grammar.");
-      setResult(data as GrammarResult);
+      const data = await readApiJson<GrammarResult>(res, "Unable to check grammar.");
+      setResult(data);
       onSaveHistory({
         mode: `Grammar (${dialect})`,
         originalText: trimmed,

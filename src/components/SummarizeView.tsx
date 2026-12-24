@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Check, Copy, Download, FileText, Loader2, RotateCcw } from "lucide-react";
 import { SAMPLE_PASSAGES, type SummarizeResult } from "../types";
+import { readApiJson } from "../utils/api";
 import { downloadTextFile, getTextStats } from "../utils/text";
 
 interface SummarizeViewProps {
@@ -48,11 +49,8 @@ export function SummarizeView({ sharedText, setSharedText, onSaveHistory }: Summ
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ text: trimmed, format, length }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || "Unable to summarize text.");
-      }
-      setResult(data as SummarizeResult);
+      const data = await readApiJson<SummarizeResult>(res, "Unable to summarize text.");
+      setResult(data);
       const savedText =
         format === "bullets"
           ? (data.keyPoints || []).map((p: string) => `• ${p}`).join("\n")
