@@ -2,7 +2,10 @@ import "dotenv/config";
 import express from "express";
 import { GoogleGenAI } from "@google/genai";
 
-const MODEL = "gemini-helium";
+const PRIMARY_MODEL = process.env.GEMINI_MODEL?.trim() || "gemini-3.5-flash-lite";
+const FALLBACK_MODEL =
+  PRIMARY_MODEL === "gemini-helium" ? "gemini-3.5-flash-lite" : "gemini-helium";
+const modelCooldownUntil = new Map<string, number>();
 
 const ai = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
@@ -57,10 +60,28 @@ function sanitizeJsonText(raw: string | undefined): string {
   return fenced ? fenced[1].trim() : trimmed;
 }
 
+function isQuotaError(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err || "")).toLowerCase();
+  return msg.includes("resource_exhausted") || msg.includes("429") || msg.includes("quota") || msg.includes("rate limit");
+}
+
+function parseRetryDelayMs(message: string): number {
+  const match = message.match(/retry in\s+(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?/i);
+  if (!match) {
+    return /per day|free tier|daily/i.test(message) ? 15 * 60_000 : 60_000;
+  }
+  const hours = Number(match[1] || 0);
+  const mins = Number(match[2] || 0);
+  const secs = Number(match[3] || 0);
+  const totalMs = (hours * 3600 + mins * 60 + secs) * 1000;
+  return totalMs > 0 ? Math.min(totalMs, 60 * 60_000) : 60_000;
+}
+
 function formatApiError(err: unknown): { status: number; message: string } {
   const rawMessage =
     err instanceof Error ? err.message : typeof err === "string" ? err : "Unexpected server error";
   const lower = rawMessage.toLowerCase();
+  console.error("[InkAlchemy API Error]", rawMessage.slice(0, 500));
 
   if (!process.env.GEMINI_API_KEY) {
     return {
@@ -74,31 +95,56 @@ function formatApiError(err: unknown): { status: number; message: string } {
       message: "API key permission error. Please check your GEMINI_API_KEY configuration.",
     };
   }
-  if (lower.includes("resource_exhausted") || lower.includes("429") || lower.includes("quota")) {
+  if (lower.includes("resource_exhausted") || lower.includes("429") || lower.includes("quota") || lower.includes("rate limit")) {
+    const retryMatch = rawMessage.match(/retry in\s+([0-9hms.\s]+)/i);
+    const retryHint = retryMatch ? ` Retry in about ${retryMatch[1].trim()}.` : "";
+    if (lower.includes("per day") || lower.includes("daily") || lower.includes("free tier")) {
+      return {
+        status: 429,
+        message: `Daily Gemini API Free Tier quota reached.${retryHint} Upgrading your API key to a paid tier in Google AI Studio removes this daily cap.`,
+      };
+    }
     return {
       status: 429,
-      message: "Rate limit reached. Please wait a moment and try again.",
+      message: `API rate limit reached.${retryHint || " Please wait about 60 seconds and try again."}`,
     };
   }
   return { status: 500, message: rawMessage };
 }
 
-async function runWithRetry<T>(fn: () => Promise<T>, retries = 2): Promise<T> {
+async function runWithRetry<T>(
+  fn: (model: string) => Promise<T>,
+  retries = 1
+): Promise<T> {
+  const now = Date.now();
+  const orderedModels = [PRIMARY_MODEL, FALLBACK_MODEL].filter((m, i, arr) => arr.indexOf(m) === i);
+  const availableModels = orderedModels.filter((m) => (modelCooldownUntil.get(m) ?? 0) <= now);
+  const candidates = availableModels.length > 0 ? availableModels : orderedModels;
+
   let lastError: unknown;
-  for (let attempt = 0; attempt <= retries; attempt++) {
-    try {
-      return await fn();
-    } catch (err) {
-      lastError = err;
-      const msg = err instanceof Error ? err.message.toLowerCase() : "";
-      const transient =
-        msg.includes("503") ||
-        msg.includes("502") ||
-        msg.includes("unavailable") ||
-        msg.includes("timeout") ||
-        msg.includes("econnreset");
-      if (!transient || attempt === retries) break;
-      await new Promise((resolve) => setTimeout(resolve, 400 * Math.pow(2, attempt)));
+  for (const model of candidates) {
+    for (let attempt = 0; attempt <= retries; attempt++) {
+      try {
+        return await fn(model);
+      } catch (err) {
+        lastError = err;
+        const msg = err instanceof Error ? err.message : "";
+        const lower = msg.toLowerCase();
+
+        if (isQuotaError(err)) {
+          modelCooldownUntil.set(model, Date.now() + parseRetryDelayMs(msg));
+          break;
+        }
+
+        const transient =
+          lower.includes("503") ||
+          lower.includes("502") ||
+          lower.includes("unavailable") ||
+          lower.includes("timeout") ||
+          lower.includes("econnreset");
+        if (!transient || attempt === retries) break;
+        await new Promise((resolve) => setTimeout(resolve, 400 * Math.pow(2, attempt)));
+      }
     }
   }
   throw lastError;
@@ -207,9 +253,9 @@ Rules:
 - For every sentence in the output (up to 16 sentences), provide 2 genuinely distinct alternative phrasings in the same tone and vocabulary level so the writer can cycle between versions.
 - Identify up to 20 prominent replaced or key vocabulary words/short phrases that appear verbatim in the "paraphrased" text and supply 4-5 strong contextual synonyms for each, spanning the chosen vocabulary level and subtle nuances.`;
 
-    const interaction = await runWithRetry(() =>
+    const interaction = await runWithRetry((model) =>
       ai.interactions.create({
-        model: MODEL,
+        model,
         system_instruction: systemInstruction,
         input: `Paraphrase the following text:\n\n${text}`,
         generation_config: { thinking_level: "low" },
@@ -306,9 +352,9 @@ app.post("/api/synonyms", async (req, res) => {
 
     const levelInstruction = WORD_LEVEL_DESCRIPTIONS[wordLevel];
 
-    const interaction = await runWithRetry(() =>
+    const interaction = await runWithRetry((model) =>
       ai.interactions.create({
-        model: MODEL,
+        model,
         system_instruction: `You are a contextual thesaurus inside a paraphrasing and book-editing studio. Provide 7 natural, grammatically compatible replacement words or short phrases for the target word as used in the given sentence, matching the "${mode}" style and "${wordLevel}" vocabulary level (${levelInstruction}). Include a genuine range of precision at that level (or across everyday to rare if "Any"). Preserve capitalization if the original word is capitalized. Do not include the original word itself.`,
         input: `Target word: "${word}"\nSentence context: "${sentence}"`,
         generation_config: { thinking_level: "minimal" },
@@ -376,9 +422,9 @@ app.post("/api/compare", async (req, res) => {
       .map((m) => `- ${m}: ${MODE_DESCRIPTIONS[m]}`)
       .join("\n");
 
-    const interaction = await runWithRetry(() =>
+    const interaction = await runWithRetry((model) =>
       ai.interactions.create({
-        model: MODEL,
+        model,
         system_instruction: `You are InkAlchemy, a multi-tone rewriting editor. Rewrite the user's source passage into each requested tone distinctly while preserving all core facts.\nVocabulary / Word Level (${wordLevel}): ${WORD_LEVEL_DESCRIPTIONS[wordLevel]}\nRewrite intensity (${synonymLevel}/4): ${SYNONYM_LEVEL_DESCRIPTIONS[synonymLevel]}\n\nRequested tones:\n${modeSpecs}`,
         input: `Source text:\n\n${text}`,
         generation_config: { thinking_level: "low" },
@@ -444,9 +490,9 @@ app.post("/api/summarize", async (req, res) => {
           ? "Retain important nuance and supporting context (around 45-60% of original length)."
           : "Strike a clear, crisp balance (around 30-40% of original length).";
 
-    const interaction = await runWithRetry(() =>
+    const interaction = await runWithRetry((model) =>
       ai.interactions.create({
-        model: MODEL,
+        model,
         system_instruction: `You are InkAlchemy, an expert editorial summarizer. Produce an accurate, faithful summary of the user's text without fabricating details.\nFormat preference: ${format}.\nLength target: ${lengthGuide}`,
         input: `Summarize the following text:\n\n${text}`,
         generation_config: { thinking_level: "low" },
@@ -552,9 +598,9 @@ Rules:
       instruction ? `Author direction:\n${instruction}` : "Continue the scene naturally with momentum and emotional resonance.",
     ];
 
-    const interaction = await runWithRetry(() =>
+    const interaction = await runWithRetry((model) =>
       ai.interactions.create({
-        model: MODEL,
+        model,
         system_instruction: systemInstruction,
         input: promptParts.join("\n\n"),
         generation_config: { thinking_level: "low" },
@@ -643,9 +689,9 @@ Rules:
 - List 2-3 brief "strengths" worth keeping.
 - Provide 4-8 concrete "suggestions" quoting exact short snippets from the ORIGINAL input text ("original"), a sharper "suggested" replacement matching the target Word Level, a short plain-English "reason", and a "category" label (e.g. "Pacing", "Word Choice", "Grammar", "Dialogue", "Clarity", "POV / Tense").`;
 
-    const interaction = await runWithRetry(() =>
+    const interaction = await runWithRetry((model) =>
       ai.interactions.create({
-        model: MODEL,
+        model,
         system_instruction: systemInstruction,
         input: `Edit the following manuscript passage:\n\n${text}`,
         generation_config: { thinking_level: "low" },
@@ -715,9 +761,9 @@ app.post("/api/book/outline", async (req, res) => {
       return;
     }
 
-    const interaction = await runWithRetry(() =>
+    const interaction = await runWithRetry((model) =>
       ai.interactions.create({
-        model: MODEL,
+        model,
         system_instruction: `You are a developmental book editor. Build a cohesive, compelling ${chapterCount}-chapter outline tailored to the book's genre (${genre}) and target vocabulary tone (${wordLevel}). Each chapter needs a clear title, a 1-sentence narrative goal, and 3 concrete scene beats.`,
         input: `Title: ${title}\nGenre: ${genre}\nPremise: ${premise}`,
         generation_config: { thinking_level: "low" },
@@ -845,9 +891,9 @@ Critical Rules:
 - Do NOT include preamble, notes, markdown fences, or chapter headings inside "humanizedText" unless they were present in the body.
 - List 2-4 crisp bullet takeaways in "improvements" explaining what you specifically made clearer or more human.`;
 
-    const interaction = await runWithRetry(() =>
+    const interaction = await runWithRetry((model) =>
       ai.interactions.create({
-        model: MODEL,
+        model,
         system_instruction: systemInstruction,
         input: `Humanize and perfect the following book text:\n\n${text}`,
         generation_config: { thinking_level: "low" },
@@ -914,9 +960,9 @@ app.post("/api/grammar", async (req, res) => {
             ? "Australian English"
             : "American English";
 
-    const interaction = await runWithRetry(() =>
+    const interaction = await runWithRetry((model) =>
       ai.interactions.create({
-        model: MODEL,
+        model,
         system_instruction: `You are a meticulous proofreader and copy editor specializing in ${dialectName}.
 Check the user's text for spelling, grammar, punctuation, clarity, and awkward phrasing.
 Rules:
@@ -991,9 +1037,9 @@ app.post("/api/translate", async (req, res) => {
         ? body.wordLevel
         : "Any";
 
-    const interaction = await runWithRetry(() =>
+    const interaction = await runWithRetry((model) =>
       ai.interactions.create({
-        model: MODEL,
+        model,
         system_instruction: `You are an expert literary and professional translator. Translate naturally into ${targetLang}${sourceLang !== "Auto-detect" ? ` from ${sourceLang}` : " (detecting the source language automatically)"}.
 Match this tone (${tone}): ${MODE_DESCRIPTIONS[tone]}
 Match this vocabulary level (${wordLevel}): ${WORD_LEVEL_DESCRIPTIONS[wordLevel]}
